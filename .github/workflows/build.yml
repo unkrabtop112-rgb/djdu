@@ -30,8 +30,8 @@ jobs:
                   applicationId 'com.pinskin.lsp'
                   minSdk 26
                   targetSdk 33
-                  versionCode 16
-                  versionName '1.15'
+                  versionCode 17
+                  versionName '1.16'
               }
               buildTypes {
                   release { minifyEnabled false }
@@ -164,7 +164,7 @@ jobs:
               public static final String MODULE_PKG = "com.pinskin.lsp";
               public static final String PREFS = "pinskin_prefs";
               /** Версия кода модуля. Должна совпадать с versionName в app/build.gradle. SystemUI присылает её приложению. */
-              public static final String VERSION = "1.15";
+              public static final String VERSION = "1.16";
 
               public static final String K_ENABLED = "enabled";
               public static final String K_SHAPE = "shape";          // 0 круг, 1 скруглённый, 2 квадрат
@@ -182,6 +182,7 @@ jobs:
 
               public static final String K_OV_ENABLED = "ovEnabled";
               public static final String K_OV_IMG = "ovB64";
+              public static final String K_OV_UNDER = "ovUnder";   // картинка под кнопками (стекло просвечивает)
               public static final String K_OV_SIZE = "ovSize";   // 5..150 % ширины блока цифр
               public static final String K_OV_ROT = "ovRot";     // -180..180 градусов
               public static final String K_OV_X = "ovX";         // 0..1000 (тысячные доли ширины блока цифр)
@@ -205,7 +206,7 @@ jobs:
               public boolean enabled, small, noClip, hideLetters, useImage;
               public int shape, bgColor, textColor, textScale, opacity, stretchX, stretchY;
               public String imageB64;
-              public boolean ovEnabled;
+              public boolean ovEnabled, ovUnder;
               public int ovSize, ovRot, ovX, ovY;
               public String ovImage;
               public boolean hideDigits, customLabels;
@@ -262,6 +263,7 @@ jobs:
                   c.useImage = sp.b(K_USE_IMG, false);
                   c.imageB64 = sp.s(K_IMG, "");
                   c.ovEnabled = sp.b(K_OV_ENABLED, false);
+                  c.ovUnder = sp.b(K_OV_UNDER, false);
                   c.ovSize = sp.i(K_OV_SIZE, 60);
                   c.ovRot = sp.i(K_OV_ROT, 0);
                   c.ovX = sp.i(K_OV_X, 500);
@@ -1293,7 +1295,7 @@ jobs:
               private ViewGroup cur;                 // куда helper-ы добавляют элементы
               private LinearLayout page;             // текущая страница (колонка)
               private TextView diagView;
-              private OverlayLayer overlayLayer;
+              private OverlayLayer overlayLayer, underLayer;
               private View previewCard;
               private Cfg lastCfg;
               private final ImageView[] keyThumbs = new ImageView[10];
@@ -1426,6 +1428,7 @@ jobs:
 
                   card("Картинка поверх клавиатуры");
                   sw("Показывать картинку поверх цифр", Cfg.K_OV_ENABLED, c.ovEnabled);
+                  sw("Под кнопками (стеклянные кнопки просвечивают картинку)", Cfg.K_OV_UNDER, c.ovUnder);
                   gbtn("Выбрать картинку из галереи", 0x55E5173F, v -> {
                       Intent i = new Intent(Intent.ACTION_GET_CONTENT);
                       i.setType("image/*");
@@ -2293,6 +2296,10 @@ jobs:
                   }
                   FrameLayout stack = new FrameLayout(this);
                   stack.setClipChildren(false);
+                  underLayer = new OverlayLayer(this, sp);       // картинка «под кнопками»
+                  underLayer.setUnderOnly(true);
+                  underLayer.setKeys(stack, keys);
+                  stack.addView(underLayer, new FrameLayout.LayoutParams(-1, -1));
                   stack.addView(grid, new FrameLayout.LayoutParams(gridW, gridH));
                   overlayLayer = new OverlayLayer(this, sp);
                   overlayLayer.setKeys(stack, keys);
@@ -2309,6 +2316,7 @@ jobs:
                   lastCfg = c;
                   for (View k : keys) KeyStyler.apply(k, c);
                   if (overlayLayer != null) overlayLayer.reload();
+                  if (underLayer != null) underLayer.reload();
               }
 
               // ====================================================================== Image
@@ -2465,7 +2473,7 @@ jobs:
               private final SharedPreferences sp;
               private Cfg cfg;
               private Bitmap bmp;
-              private boolean dragMode, dragging;
+              private boolean dragMode, dragging, underOnly;
               private float offX, offY;
               private ViewGroup root;
               private List<View> keyViews;
@@ -2495,6 +2503,9 @@ jobs:
 
               public void setDragMode(boolean on) { dragMode = on; invalidate(); }
 
+              /** true: слой лежит под кнопками и рисует картинку только в режиме «под кнопками». */
+              public void setUnderOnly(boolean on) { underOnly = on; }
+
               public void reload() {
                   cfg = Cfg.from(sp);
                   bmp = cfg.ovEnabled ? PinOverlay.bitmap(cfg.ovImage) : null;
@@ -2520,7 +2531,11 @@ jobs:
               protected void onDraw(Canvas c) {
                   if (bmp == null) return;
                   keypadRect(kp);
-                  PinOverlay.draw(c, kp, bmp, cfg.ovSize, cfg.ovRot, cfg.ovX, cfg.ovY, paint);
+                  if (underOnly) {
+                      if (cfg.ovUnder) PinOverlay.draw(c, kp, bmp, cfg.ovSize, cfg.ovRot, cfg.ovX, cfg.ovY, paint);
+                      return;
+                  }
+                  if (!cfg.ovUnder) PinOverlay.draw(c, kp, bmp, cfg.ovSize, cfg.ovRot, cfg.ovX, cfg.ovY, paint);
                   if (dragMode) {
                       float w = PinOverlay.imageWidth(kp, cfg.ovSize);
                       float h = PinOverlay.imageHeight(w, bmp);
@@ -2534,7 +2549,7 @@ jobs:
 
               @Override
               public boolean onTouchEvent(MotionEvent e) {
-                  if (!dragMode || bmp == null || getWidth() == 0 || getHeight() == 0) return false;
+                  if (underOnly || !dragMode || bmp == null || getWidth() == 0 || getHeight() == 0) return false;
                   float x = e.getX(), y = e.getY();
                   switch (e.getActionMasked()) {
                       case MotionEvent.ACTION_DOWN: {
@@ -2578,7 +2593,7 @@ jobs:
                   }
               }
 
-              private static int clamp(int v) { return Math.max(0, Math.min(1000, v)); }
+              private static int clamp(int v) { return Math.max(-500, Math.min(1500, v)); }
           }
           PINSKIN_EOF
           mkdir -p 'app/src/main/java/com/pinskin/lsp'
@@ -2594,6 +2609,7 @@ jobs:
           import android.graphics.Rect;
           import android.graphics.RectF;
           import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.LayerDrawable;
           import android.os.SystemClock;
           import android.util.Base64;
           import android.view.View;
@@ -2805,24 +2821,75 @@ jobs:
                * refresher вызывается из draw не чаще раза в 2,5 с: так новые настройки подхватываются
                * и тогда, когда клавиатура SystemUI создана давно и не пересоздаётся.
                */
+              /** Прозрачность внутри поддерева контейнера (alpha самого контейнера и выше применяет система, не мы). */
+              static float effAlphaWithin(View v, ViewGroup stop) {
+                  if (!v.isAttachedToWindow()) return 0f;
+                  float a = 1f;
+                  View cur = v;
+                  while (cur != null && cur != stop) {
+                      if (cur.getVisibility() != View.VISIBLE) return 0f;
+                      a *= cur.getAlpha();
+                      ViewParent p = cur.getParent();
+                      cur = (p instanceof View) ? (View) p : null;
+                  }
+                  return a;
+              }
+
+              private static void place(ViewGroup cont, Host h, boolean below) {
+                  // фон мог быть заменён системой: тогда оборачиваем заново
+                  boolean wrapperLost = h.below && h.wrapper != null && cont.getBackground() != h.wrapper;
+                  if (h.placed && h.below == below && !wrapperLost) return;
+                  if (h.placed) {
+                      if (h.below) {
+                          if (h.wrapper != null && cont.getBackground() == h.wrapper) cont.setBackground(h.origBg);
+                          h.wrapper = null;
+                          h.origBg = null;
+                      } else {
+                          cont.getOverlay().remove(h);
+                      }
+                  }
+                  if (below) {
+                      Drawable orig = cont.getBackground();
+                      LayerDrawable ld = new LayerDrawable(orig != null ? new Drawable[]{orig, h} : new Drawable[]{h});
+                      h.origBg = orig;
+                      h.wrapper = ld;
+                      cont.setBackground(ld);
+                  } else {
+                      cont.getOverlay().add(h);
+                  }
+                  h.below = below;
+                  h.placed = true;
+              }
+
+              /**
+               * Картинка вшивается в блок ввода PIN: берём ближайшего предка кнопок, внутри которого все цифры, и рисуем
+               * в его собственной отрисовке (над кнопками) или в его фоне (под кнопками). Поэтому она живёт по правилам
+               * этого блока: видимость, alpha, сдвиг и анимации появления.
+               */
               public static void attach(View key, Cfg cfg, Class<?> keyCls, Runnable refresher) {
-                  View top = key.getRootView();
-                  if (!(top instanceof ViewGroup)) { attachStatus = "нет корневого ViewGroup"; return; }
-                  ViewGroup cont = (ViewGroup) top;
+                  ViewGroup cont = null;
+                  View p = key;
+                  for (int i = 0; i < 8 && p.getParent() instanceof ViewGroup; i++) {
+                      ViewGroup g = (ViewGroup) p.getParent();
+                      if (count(g, keyCls) >= 9) { cont = g; break; }
+                      p = g;
+                  }
+                  if (cont == null) { attachStatus = "блок ввода PIN не найден (выше кнопки нет предка с 9+ цифрами)"; return; }
                   Host h = HOSTS.get(cont);
                   if (h == null) {
                       h = new Host(cont, keyCls);
                       HOSTS.put(cont, h);
-                      cont.getOverlay().add(h);
                       cont.addOnLayoutChangeListener(h);
                   }
                   h.cfg = cfg;
                   h.refresher = refresher;
                   Bitmap b = cfg.ovEnabled ? bitmap(cfg.ovImage) : null;
                   h.bmp = b;
+                  place(cont, h, cfg.ovUnder);
                   measureLayout(cont, keyCls);
                   h.setBounds(0, 0, cont.getWidth(), cont.getHeight());
-                  attachStatus = "корень=" + cont.getClass().getSimpleName() + " " + cont.getWidth() + "x" + cont.getHeight()
+                  attachStatus = "вшито в " + cont.getClass().getSimpleName() + " " + cont.getWidth() + "x" + cont.getHeight()
+                          + ", слой " + (cfg.ovUnder ? "под кнопками" : "над кнопками")
                           + ", клавиш=" + count(cont, keyCls) + ", включено=" + cfg.ovEnabled
                           + ", картинка=" + (b != null ? b.getWidth() + "x" + b.getHeight()
                                   : (cfg.ovImage.isEmpty() ? "не выбрана" : "не декодируется"));
@@ -2837,6 +2904,9 @@ jobs:
                   volatile Cfg cfg;
                   volatile Bitmap bmp;
                   volatile Runnable refresher;
+                  boolean below, placed;
+                  Drawable origBg;
+                  LayerDrawable wrapper;
                   private long lastRefresh;
                   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
                   private final Rect tmp = new Rect();
@@ -2858,7 +2928,7 @@ jobs:
 
                   private void collect(ViewGroup cont, View v) {
                       if (keyCls.isInstance(v)) {
-                          float ea = effAlpha(v);
+                          float ea = effAlphaWithin(v, cont);
                           if (ea < 0.02f) { faded++; return; }   // кнопки скрыты (экран блокировки, анимация закрытия PIN)
                           // строгая проверка «кнопка на экране» отключена: она могла прятать картинку на реальном PIN
                           shown++;
@@ -3090,7 +3160,7 @@ jobs:
                   switch (k) {
                       case Cfg.K_ENABLED: case Cfg.K_SMALL: case Cfg.K_NOCLIP: case Cfg.K_HIDE: case Cfg.K_USE_IMG:
                       case Cfg.K_OV_ENABLED: case Cfg.K_HIDE_DIGITS: case Cfg.K_CUSTOM_LBL: case Cfg.K_PRESS_ANIM:
-                      case Cfg.K_KEYIMG_ON: case Cfg.K_GLASS_ON:
+                      case Cfg.K_KEYIMG_ON: case Cfg.K_GLASS_ON: case Cfg.K_OV_UNDER:
                           return Boolean.class;
                       case Cfg.K_IMG: case Cfg.K_OV_IMG:
                           return String.class;
