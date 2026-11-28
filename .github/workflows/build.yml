@@ -30,8 +30,8 @@ jobs:
                   applicationId 'com.pinskin.lsp'
                   minSdk 26
                   targetSdk 33
-                  versionCode 14
-                  versionName '1.13'
+                  versionCode 16
+                  versionName '1.15'
               }
               buildTypes {
                   release { minifyEnabled false }
@@ -50,7 +50,12 @@ jobs:
           cat > 'app/src/main/AndroidManifest.xml' <<'PINSKIN_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+
               <application
+                  android:requestLegacyExternalStorage="true"
                   android:label="@string/app_name"
                   android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher"
@@ -159,7 +164,7 @@ jobs:
               public static final String MODULE_PKG = "com.pinskin.lsp";
               public static final String PREFS = "pinskin_prefs";
               /** Версия кода модуля. Должна совпадать с versionName в app/build.gradle. SystemUI присылает её приложению. */
-              public static final String VERSION = "1.13";
+              public static final String VERSION = "1.15";
 
               public static final String K_ENABLED = "enabled";
               public static final String K_SHAPE = "shape";          // 0 круг, 1 скруглённый, 2 квадрат
@@ -184,6 +189,10 @@ jobs:
 
               public static final String K_HIDE_DIGITS = "hideDigits";
               public static final String K_CUSTOM_LBL = "customLabels";
+              public static final String K_GLASS_ON = "glassOn";
+              public static final String K_GLASS_TINT = "glassTint";   // ARGB цвет стекла
+              public static final String K_GLASS_FILL = "glassFill";   // 5..60 % плотность стекла
+              public static final String K_GLASS_RIM = "glassRim";     // 0..100 % яркость кромки и блика
               public static final String K_KEY_GAP = "keyGap";       // 0..40 % зазор внутри клетки кнопки
               public static final String K_SPREAD_X = "spreadX";     // -50..30 % ширины кнопки: сдвиг колонок от центра
               public static final String K_SPREAD_Y = "spreadY";     // -30..40 % высоты кнопки: сдвиг рядов от центра
@@ -204,6 +213,8 @@ jobs:
               public boolean keyImgOn;
               public boolean pressAnim;
               public int keyGap;
+              public boolean glassOn;
+              public int glassTint, glassFill, glassRim;
               public int spreadX, spreadY;
               public int pressPop;
               public final String[] keyImages = new String[10];
@@ -262,6 +273,10 @@ jobs:
                   c.keyImgOn = sp.b(K_KEYIMG_ON, true);
                   c.pressAnim = sp.b(K_PRESS_ANIM, false);
                   c.keyGap = sp.i(K_KEY_GAP, 12);
+                  c.glassOn = sp.b(K_GLASS_ON, false);
+                  c.glassTint = sp.i(K_GLASS_TINT, 0xFFFFFFFF);
+                  c.glassFill = sp.i(K_GLASS_FILL, 28);
+                  c.glassRim = sp.i(K_GLASS_RIM, 70);
                   c.spreadX = sp.i(K_SPREAD_X, 0);
                   c.spreadY = sp.i(K_SPREAD_Y, 0);
                   c.pressPop = sp.i(K_PRESS_POP, 12);
@@ -834,6 +849,147 @@ jobs:
           }
           PINSKIN_EOF
           mkdir -p 'app/src/main/java/com/pinskin/lsp'
+          cat > 'app/src/main/java/com/pinskin/lsp/KeyGlass.java' <<'PINSKIN_EOF'
+          package com.pinskin.lsp;
+
+          import android.animation.ValueAnimator;
+          import android.graphics.Canvas;
+          import android.graphics.ColorFilter;
+          import android.graphics.LinearGradient;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.RadialGradient;
+          import android.graphics.Rect;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.drawable.Drawable;
+
+          /**
+           * Кнопка в стиле «матовое стекло» как на iPhone: полупрозрачная заливка, светлеющий к краю «толстый» ободок,
+           * блик сверху, двойная стеклянная кромка и подсветка при нажатии.
+           * Это имитация: настоящего размытия обоев под кнопкой здесь нет.
+           */
+          public final class KeyGlass extends Drawable {
+              private static final int WHITE = 0xFFFFFFFF;
+
+              private final int shape;
+              private final int tint;
+              private final float fill, rim, gapFrac, density;
+              private final Paint baseP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint depthP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint glossP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint shadeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint edgeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint innerP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint boostP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Path path = new Path();
+              private final Path innerPath = new Path();
+              private final RectF r = new RectF();
+              private final RectF ri = new RectF();
+              private float boost;
+              private ValueAnimator anim;
+
+              /** fillPct 5..60 — плотность стекла, rimPct 0..100 — яркость кромки и блика, gapPct 0..40 — зазор внутри клетки. */
+              public KeyGlass(int shape, int tint, int fillPct, int rimPct, int gapPct, float density) {
+                  this.shape = shape;
+                  this.tint = tint;
+                  this.fill = Math.max(5, Math.min(60, fillPct)) / 100f;
+                  this.rim = Math.max(0, Math.min(100, rimPct)) / 100f;
+                  this.gapFrac = Math.max(0, Math.min(40, gapPct)) / 100f;
+                  this.density = density;
+                  edgeP.setStyle(Paint.Style.STROKE);
+                  edgeP.setStrokeWidth(1.5f * density);
+                  innerP.setStyle(Paint.Style.STROKE);
+                  innerP.setStrokeWidth(1.2f * density);
+                  boostP.setColor(WHITE);
+              }
+
+              private static int a(int color, float alpha01) {
+                  float al = Math.max(0f, Math.min(1f, alpha01));
+                  return (color & 0x00FFFFFF) | (Math.round(al * 255f) << 24);
+              }
+
+              @Override
+              protected void onBoundsChange(Rect b) {
+                  float m = Math.min(b.width(), b.height());
+                  float inset = 2.2f * density;
+                  path.reset();
+                  innerPath.reset();
+                  if (shape == 0) {
+                      float s = m * (1f - gapFrac);
+                      r.set(b.exactCenterX() - s / 2f, b.exactCenterY() - s / 2f, b.exactCenterX() + s / 2f, b.exactCenterY() + s / 2f);
+                      path.addOval(r, Path.Direction.CW);
+                      ri.set(r);
+                      ri.inset(inset, inset);
+                      innerPath.addOval(ri, Path.Direction.CW);
+                  } else {
+                      float g = m * gapFrac / 2f;
+                      r.set(b.left + g, b.top + g, b.right - g, b.bottom - g);
+                      float rad = shape == 1 ? Math.min(18f * density, m * 0.3f) : 0f;
+                      path.addRoundRect(r, rad, rad, Path.Direction.CW);
+                      ri.set(r);
+                      ri.inset(inset, inset);
+                      float radi = Math.max(0f, rad - inset);
+                      innerPath.addRoundRect(ri, radi, radi, Path.Direction.CW);
+                  }
+                  float f = fill;
+                  baseP.setShader(new LinearGradient(0, r.top, 0, r.bottom,
+                          a(tint, f * 1.3f), a(tint, f * 0.8f), Shader.TileMode.CLAMP));
+                  float rad = Math.max(r.width(), r.height()) / 2f;
+                  depthP.setShader(new RadialGradient(r.centerX(), r.centerY(), Math.max(1f, rad),
+                          new int[]{a(tint, 0f), a(tint, 0f), a(tint, f * 1.1f)}, new float[]{0f, 0.6f, 1f},
+                          Shader.TileMode.CLAMP));
+                  glossP.setShader(new LinearGradient(0, r.top, 0, r.top + r.height() * 0.5f,
+                          a(WHITE, 0.32f * rim), a(WHITE, 0f), Shader.TileMode.CLAMP));
+                  shadeP.setShader(new LinearGradient(0, r.centerY(), 0, r.bottom,
+                          a(0xFF000000, 0f), a(0xFF000000, 0.14f), Shader.TileMode.CLAMP));
+                  float[] pos = {0f, 0.4f, 0.62f, 1f};
+                  edgeP.setShader(new LinearGradient(r.left, r.top, r.right, r.bottom,
+                          new int[]{a(WHITE, 0.95f * rim), a(WHITE, 0.12f * rim), a(WHITE, 0.04f * rim), a(WHITE, 0.65f * rim)},
+                          pos, Shader.TileMode.CLAMP));
+                  innerP.setShader(new LinearGradient(r.left, r.top, r.right, r.bottom,
+                          new int[]{a(WHITE, 0.35f * rim), a(WHITE, 0.03f * rim), a(WHITE, 0.03f * rim), a(WHITE, 0.22f * rim)},
+                          pos, Shader.TileMode.CLAMP));
+              }
+
+              @Override
+              public void draw(Canvas c) {
+                  if (r.isEmpty()) return;
+                  c.drawPath(path, baseP);
+                  c.drawPath(path, depthP);
+                  c.save();
+                  c.clipPath(path);
+                  c.drawRect(r, glossP);
+                  c.drawRect(r, shadeP);
+                  c.restore();
+                  if (boost > 0f) {
+                      boostP.setAlpha(Math.round(255f * 0.24f * boost));
+                      c.drawPath(path, boostP);
+                  }
+                  c.drawPath(innerPath, innerP);
+                  c.drawPath(path, edgeP);
+              }
+
+              /** Подсветка при нажатии (вызывает PressAnim). delay — сколько подержать перед отпусканием. */
+              public void press(boolean down, long delay) {
+                  if (anim != null) anim.cancel();
+                  anim = ValueAnimator.ofFloat(boost, down ? 1f : 0f);
+                  anim.setDuration(down ? 70L : 240L);
+                  anim.setStartDelay(down ? 0L : delay);
+                  anim.addUpdateListener(va -> {
+                      boost = (float) va.getAnimatedValue();
+                      invalidateSelf();
+                  });
+                  anim.start();
+              }
+
+              @Override public void setAlpha(int alpha) { }
+              @Override public void setColorFilter(ColorFilter f) { }
+              @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+          }
+          PINSKIN_EOF
+          mkdir -p 'app/src/main/java/com/pinskin/lsp'
           cat > 'app/src/main/java/com/pinskin/lsp/KeyShape.java' <<'PINSKIN_EOF'
           package com.pinskin.lsp;
 
@@ -1005,7 +1161,11 @@ jobs:
                           if (kb != null) bmp = kb;
                       }
                   }
-                  key.setBackground(new KeyShape(shape, c.bgColor, bmp, c.keyGap, density));
+                  if (c.glassOn && bmp == null) {
+                      key.setBackground(new KeyGlass(shape, c.glassTint, c.glassFill, c.glassRim, c.keyGap, density));
+                  } else {
+                      key.setBackground(new KeyShape(shape, c.bgColor, bmp, c.keyGap, density));
+                  }
                   key.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
                   key.setClipToOutline(false);
 
@@ -1139,9 +1299,14 @@ jobs:
               private final ImageView[] keyThumbs = new ImageView[10];
               private final TextView[] keyThumbTxt = new TextView[10];
               private TextView[] shapeChips;
-              private final View[] pages = new View[2];
-              private final LinearLayout[] cols = new LinearLayout[2];
-              private final TextView[] tabLabels = new TextView[2];
+              private static final int TAB_W = 100;   // ширина одной вкладки, dp
+              private static final int TABS = 3;      // 0 Misc, 1 Config, 2 Credits
+              private final View[] pages = new View[TABS];
+              private final LinearLayout[] cols = new LinearLayout[TABS];
+              private final TextView[] tabLabels = new TextView[TABS];
+              private TextView cfgStatus, grantBtn;
+              private LinearLayout themesBox;
+              private EditText themeName;
               private View indicator;
               private FrameLayout tabBar;
               private int selected = 0, topInset = 0, bottomInset = 0;
@@ -1160,7 +1325,7 @@ jobs:
 
                   FrameLayout frame = new FrameLayout(this);
                   frame.addView(new AuroraView(this), new FrameLayout.LayoutParams(-1, -1));
-                  for (int i = 0; i < 2; i++) {
+                  for (int i = 0; i < TABS; i++) {
                       ScrollView sv = new ScrollView(this);
                       sv.setVerticalScrollBarEnabled(false);
                       sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1172,12 +1337,13 @@ jobs:
                       frame.addView(sv, new FrameLayout.LayoutParams(-1, -1));
                   }
                   buildMisc(c);
+                  buildConfig();
                   buildCredits();
                   buildTabBar(frame);
                   setContentView(frame);
 
-                  pages[1 - selected].setVisibility(View.GONE);
-                  indicator.setTranslationX(selected * dp(116));
+                  for (int i = 0; i < TABS; i++) if (i != selected) pages[i].setVisibility(View.GONE);
+                  indicator.setTranslationX(selected * dp(TAB_W));
                   updateTabColors();
                   applyInsets();
                   frame.setOnApplyWindowInsetsListener((v, in) -> {
@@ -1201,6 +1367,7 @@ jobs:
               protected void onResume() {
                   super.onResume();
                   updateDiag();
+                  refreshConfigTab();   // вернулись с экрана выдачи доступа к файлам
               }
 
               private void setupWindow() {
@@ -1281,6 +1448,17 @@ jobs:
                   colorRow("Цвет кнопок", Cfg.K_BG, c.bgColor);
                   colorRow("Цвет цифр", Cfg.K_TEXT, c.textColor);
                   seek("Размер кружка (зазор внутри кнопки)", Cfg.K_KEY_GAP, 0, 40, c.keyGap, "%");
+
+                  card("Стекло как на iPhone");
+                  sw("Стеклянные кнопки", Cfg.K_GLASS_ON, c.glassOn);
+                  colorRow("Цвет стекла", Cfg.K_GLASS_TINT, c.glassTint);
+                  seek("Плотность стекла", Cfg.K_GLASS_FILL, 5, 60, c.glassFill, "%");
+                  seek("Яркость кромки и блика", Cfg.K_GLASS_RIM, 0, 100, c.glassRim, "%");
+                  TextView glassHint = tv("Матовое стекло: полупрозрачная заливка, светлая кромка, блик и подсветка при нажатии. "
+                          + "Это имитация: настоящего размытия обоев под кнопкой нет. Работает вместо «Цвета кнопок»; "
+                          + "если на кнопке своя картинка, стекло не рисуется.", 12, TEXT2, false);
+                  glassHint.setPadding(0, dp(6), 0, 0);
+                  cur.addView(glassHint);
 
                   card("Расстояние между кнопками");
                   seek("По горизонтали", Cfg.K_SPREAD_X, -50, 30, c.spreadX, "%");
@@ -1373,19 +1551,162 @@ jobs:
                   cur.addView(how);
               }
 
-              private void buildCredits() {
+              // ====================================================================== Config tab (themes)
+              private void buildConfig() {
                   page = cols[1];
                   cur = cols[1];
-                  cols[1].setGravity(Gravity.CENTER_HORIZONTAL);
-                  cols[1].addView(new View(this), new LinearLayout.LayoutParams(1, dp(36)));
+                  TextView title = tv("Темы", 26, TEXT1, true);
+                  title.setPadding(dp(4), 0, dp(4), dp(14));
+                  cols[1].addView(title);
+
+                  card("Хранилище");
+                  cfgStatus = tv("", 13, TEXT2, false);
+                  cfgStatus.setLineSpacing(0, 1.15f);
+                  cur.addView(cfgStatus);
+                  grantBtn = gbtn("Дать доступ к файлам", 0x55E5173F, v -> ThemeStore.requestAccess(this));
+
+                  card("Сохранить тему");
+                  themeName = new EditText(this);
+                  themeName.setHint("Название темы");
+                  themeName.setHintTextColor(0x55FFFFFF);
+                  themeName.setTextColor(TEXT1);
+                  themeName.setTextSize(16);
+                  themeName.setSingleLine(true);
+                  themeName.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(40)});
+                  themeName.setBackground(new GlassDrawable(dpf(16), dpf(1f), 0));
+                  themeName.setPadding(dp(16), 0, dp(16), 0);
+                  LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-1, dp(52));
+                  nlp.topMargin = dp(4);
+                  cur.addView(themeName, nlp);
+                  gbtn("Сохранить текущие настройки как тему", 0x55E5173F, v -> saveTheme());
+
+                  card("Мои темы");
+                  themesBox = new LinearLayout(this);
+                  themesBox.setOrientation(LinearLayout.VERTICAL);
+                  cur.addView(themesBox);
+                  refreshConfigTab();
+              }
+
+              private TextView smallBtn(String text, int tint, View.OnClickListener l) {
+                  TextView t = tv(text, 13, TEXT1, true);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(dp(8), dp(11), dp(8), dp(11));
+                  t.setBackground(new GlassDrawable(dpf(16), dpf(1f), tint));
+                  t.setOnClickListener(l);
+                  pressable(t);
+                  return t;
+              }
+
+              private void refreshConfigTab() {
+                  if (cfgStatus == null || themesBox == null) return;
+                  boolean ok = ThemeStore.hasAccess(this);
+                  cfgStatus.setText("Папка: " + ThemeStore.dir().getPath() + "\n"
+                          + (ok ? "Доступ к файлам есть. Темы лежат в обычной папке телефона и переживают удаление "
+                                  + "и переустановку Blood Knife. После переустановки просто снова дай доступ к файлам."
+                                  : "Нет доступа к файлам. Нажми кнопку ниже, включи «Разрешить доступ ко всем файлам» "
+                                  + "и вернись в приложение."));
+                  grantBtn.setVisibility(ok ? View.GONE : View.VISIBLE);
+                  themesBox.removeAllViews();
+                  if (!ok) {
+                      themesBox.addView(tv("Список появится после выдачи доступа.", 13, TEXT2, false));
+                      return;
+                  }
+                  List<ThemeStore.Item> items = ThemeStore.list();
+                  if (items.isEmpty()) {
+                      themesBox.addView(tv("Сохранённых тем пока нет.", 13, TEXT2, false));
+                      return;
+                  }
+                  java.text.DateFormat df = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT);
+                  for (ThemeStore.Item it : items) {
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                      lp.topMargin = dp(8);
+                      themesBox.addView(themeRow(it, df), lp);
+                  }
+              }
+
+              private View themeRow(final ThemeStore.Item it, java.text.DateFormat df) {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(14), dp(12), dp(14), dp(12));
+                  box.setBackground(new GlassDrawable(dpf(18), dpf(1f), 0));
+                  box.addView(tv(it.name, 16, TEXT1, true));
+                  box.addView(tv(df.format(new java.util.Date(it.created)) + " · " + Math.max(1, it.size / 1024) + " КБ", 12, TEXT2, false));
+                  LinearLayout btns = new LinearLayout(this);
+                  btns.setPadding(0, dp(10), 0, 0);
+                  LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, -2, 1f);
+                  b1.rightMargin = dp(4);
+                  LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, -2, 1f);
+                  b2.leftMargin = dp(4);
+                  btns.addView(smallBtn("Применить", 0x80E5173F, v -> new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                          .setTitle("Применить тему «" + it.name + "»?")
+                          .setMessage("Текущие настройки будут заменены. Если они нужны, сначала сохрани их как тему.")
+                          .setPositiveButton("Применить", (dd, ww) -> applyThemeFile(it))
+                          .setNegativeButton("Отмена", null)
+                          .show()), b1);
+                  btns.addView(smallBtn("Удалить", 0, v -> new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                          .setTitle("Удалить тему «" + it.name + "»?")
+                          .setPositiveButton("Удалить", (dd, ww) -> {
+                              if (!it.file.delete()) Toast.makeText(this, "Не удалось удалить файл", Toast.LENGTH_SHORT).show();
+                              refreshConfigTab();
+                          })
+                          .setNegativeButton("Отмена", null)
+                          .show()), b2);
+                  box.addView(btns);
+                  return box;
+              }
+
+              private void saveTheme() {
+                  if (!ThemeStore.hasAccess(this)) {
+                      Toast.makeText(this, "Сначала дай доступ к файлам", Toast.LENGTH_LONG).show();
+                      ThemeStore.requestAccess(this);
+                      return;
+                  }
+                  String name = ThemeStore.safeName(themeName.getText().toString());
+                  if (name.isEmpty()) {
+                      Toast.makeText(this, "Введи название темы", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  try {
+                      ThemeStore.save(name, ThemeStore.sanitize(sp.getAll()));
+                      themeName.setText("");
+                      Toast.makeText(this, "Тема «" + name + "» сохранена", Toast.LENGTH_SHORT).show();
+                      refreshConfigTab();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Не удалось сохранить: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void applyThemeFile(ThemeStore.Item it) {
+                  try {
+                      java.util.Map<String, Object> m = ThemeStore.read(it.file);
+                      SharedPreferences.Editor ed = sp.edit().clear();
+                      for (java.util.Map.Entry<String, Object> en : m.entrySet()) {
+                          Object v = en.getValue();
+                          if (v instanceof Boolean) ed.putBoolean(en.getKey(), (Boolean) v);
+                          else if (v instanceof Integer) ed.putInt(en.getKey(), (Integer) v);
+                          else if (v instanceof String) ed.putString(en.getKey(), (String) v);
+                      }
+                      ed.apply();
+                      Toast.makeText(this, "Тема «" + it.name + "» применена", Toast.LENGTH_SHORT).show();
+                      recreate();
+                  } catch (Exception e) {
+                      Toast.makeText(this, "Не удалось прочитать тему", Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void buildCredits() {
+                  page = cols[2];
+                  cur = cols[2];
+                  cols[2].setGravity(Gravity.CENTER_HORIZONTAL);
+                  cols[2].addView(new View(this), new LinearLayout.LayoutParams(1, dp(36)));
                   LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(112), dp(112));
                   ilp.gravity = Gravity.CENTER_HORIZONTAL;
-                  cols[1].addView(iconView(dp(112)), ilp);
+                  cols[2].addView(iconView(dp(112)), ilp);
 
                   TextView t = tv("Blood Knife", 30, TEXT1, true);
                   t.setGravity(Gravity.CENTER);
                   t.setPadding(0, dp(18), 0, 0);
-                  cols[1].addView(t, new LinearLayout.LayoutParams(-1, -2));
+                  cols[2].addView(t, new LinearLayout.LayoutParams(-1, -2));
 
                   String ver = "";
                   try { ver = " · v" + getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
@@ -1393,7 +1714,7 @@ jobs:
                   TextView s = tv("LSPosed-модуль" + ver, 13, TEXT2, false);
                   s.setGravity(Gravity.CENTER);
                   s.setPadding(0, dp(4), 0, dp(26));
-                  cols[1].addView(s, new LinearLayout.LayoutParams(-1, -2));
+                  cols[2].addView(s, new LinearLayout.LayoutParams(-1, -2));
 
                   card(null);
                   TextView by = tv("by: @dcpcall (tg)", 20, TEXT1, true);
@@ -1408,25 +1729,25 @@ jobs:
 
                   indicator = new View(this);
                   indicator.setBackground(new GlassDrawable(dpf(28), dpf(1.2f), 0x73E5173F));
-                  FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(116), dp(54),
+                  FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(TAB_W), dp(54),
                           Gravity.CENTER_VERTICAL | Gravity.START);
                   ilp.leftMargin = dp(6);
                   tabBar.addView(indicator, ilp);
 
                   LinearLayout row = new LinearLayout(this);
                   row.setPadding(dp(6), 0, dp(6), 0);
-                  String[] names = {"Misc", "Credits"};
-                  for (int i = 0; i < 2; i++) {
+                  String[] names = {"Misc", "Config", "Credits"};
+                  for (int i = 0; i < TABS; i++) {
                       final int idx = i;
                       TextView t = tv(names[i], 15, TEXT2, true);
                       t.setGravity(Gravity.CENTER);
                       t.setOnClickListener(v -> select(idx));
                       pressable(t);
                       tabLabels[i] = t;
-                      row.addView(t, new LinearLayout.LayoutParams(dp(116), -1));
+                      row.addView(t, new LinearLayout.LayoutParams(dp(TAB_W), -1));
                   }
                   tabBar.addView(row, new FrameLayout.LayoutParams(-1, -1));
-                  frame.addView(tabBar, new FrameLayout.LayoutParams(dp(244), dp(66),
+                  frame.addView(tabBar, new FrameLayout.LayoutParams(dp(TAB_W * TABS + 12), dp(66),
                           Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
               }
 
@@ -1434,7 +1755,7 @@ jobs:
                   if (idx == selected) return;
                   final int old = selected;
                   selected = idx;
-                  indicator.animate().translationX(idx * dp(116)).setDuration(420)
+                  indicator.animate().translationX(idx * dp(TAB_W)).setDuration(420)
                           .setInterpolator(new OvershootInterpolator(1.15f)).start();
                   updateTabColors();
 
@@ -1454,7 +1775,7 @@ jobs:
               }
 
               private void updateTabColors() {
-                  for (int i = 0; i < 2; i++) tabLabels[i].setTextColor(i == selected ? 0xFFFFFFFF : TEXT2);
+                  for (int i = 0; i < TABS; i++) tabLabels[i].setTextColor(i == selected ? 0xFFFFFFFF : TEXT2);
               }
 
               private void playEntrance(LinearLayout col) {
@@ -2603,8 +2924,9 @@ jobs:
           import java.util.WeakHashMap;
 
           /**
-           * Анимация нажатия кнопки: запускается самим касанием, а не состоянием «pressed» (оно приходит с задержкой).
-           * На время нажатия снимается обрезка у всех родителей кнопки, иначе выросшую кнопку срезает контейнер.
+           * Реакция кнопки на касание: «выдвижение» (масштаб) и подсветка стекла. Запускается самим касанием, а не
+           * состоянием «pressed» (оно приходит с задержкой). На время нажатия снимается обрезка у всех родителей кнопки,
+           * иначе выросшую кнопку срезает контейнер.
            */
           public final class PressAnim {
               private PressAnim() {}
@@ -2654,31 +2976,208 @@ jobs:
               }
 
               public static void onTouch(View key, MotionEvent e, Cfg c) {
-                  if (c == null || !c.enabled || !c.pressAnim) return;
+                  if (c == null || !c.enabled) return;
+                  KeyGlass glass = (c.glassOn && key.getBackground() instanceof KeyGlass) ? (KeyGlass) key.getBackground() : null;
+                  if (!c.pressAnim && glass == null) return;
                   int a = e.getActionMasked();
                   float small = c.small ? 0.8f : 1f;
                   float bx = c.stretchX / 100f * small;
                   float by = c.stretchY / 100f * small;
                   if (a == MotionEvent.ACTION_DOWN) {
-                      active++;
-                      H.removeCallbacks(RESTORE);
-                      unclip(key);
-                      H.postDelayed(RESTORE, 5000L);   // страховка, если UP почему-то не придёт
                       DOWN.put(key, SystemClock.uptimeMillis());
-                      float pk = 1f + Math.max(4, Math.min(30, c.pressPop)) / 100f;
-                      key.animate().cancel();
-                      key.animate().setStartDelay(0).scaleX(bx * pk).scaleY(by * pk)
-                              .setDuration(80).setInterpolator(new DecelerateInterpolator()).start();
+                      if (glass != null) glass.press(true, 0L);
+                      if (c.pressAnim) {
+                          active++;
+                          H.removeCallbacks(RESTORE);
+                          unclip(key);
+                          H.postDelayed(RESTORE, 5000L);   // страховка, если UP почему-то не придёт
+                          float pk = 1f + Math.max(4, Math.min(30, c.pressPop)) / 100f;
+                          key.animate().cancel();
+                          key.animate().setStartDelay(0).scaleX(bx * pk).scaleY(by * pk)
+                                  .setDuration(80).setInterpolator(new DecelerateInterpolator()).start();
+                      }
                   } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                       Long t0 = DOWN.remove(key);
                       long held = t0 == null ? MIN_HOLD_MS : SystemClock.uptimeMillis() - t0;
                       long delay = Math.max(0L, MIN_HOLD_MS - held);
-                      key.animate().setStartDelay(delay).scaleX(bx).scaleY(by)
-                              .setDuration(260).setInterpolator(new OvershootInterpolator(2.5f)).start();
-                      if (active > 0) active--;
-                      H.removeCallbacks(RESTORE);
-                      H.postDelayed(RESTORE, delay + 260L + 200L);   // вернуть обрезку после возврата кнопки
+                      if (glass != null) glass.press(false, delay);
+                      if (c.pressAnim) {
+                          key.animate().setStartDelay(delay).scaleX(bx).scaleY(by)
+                                  .setDuration(260).setInterpolator(new OvershootInterpolator(2.5f)).start();
+                          if (active > 0) active--;
+                          H.removeCallbacks(RESTORE);
+                          H.postDelayed(RESTORE, delay + 260L + 200L);   // вернуть обрезку после возврата кнопки
+                      }
                   }
+              }
+          }
+          PINSKIN_EOF
+          mkdir -p 'app/src/main/java/com/pinskin/lsp'
+          cat > 'app/src/main/java/com/pinskin/lsp/ThemeStore.java' <<'PINSKIN_EOF'
+          package com.pinskin.lsp;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.Settings;
+
+          import org.json.JSONObject;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.HashMap;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.Map;
+
+          /**
+           * Темы лежат обычными файлами в /sdcard/BloodKnife/themes (JSON). Удаление или переустановка приложения
+           * их не трогает. Для записи нужен доступ ко всем файлам (Android 11+) или WRITE_EXTERNAL_STORAGE.
+           */
+          public final class ThemeStore {
+              private ThemeStore() {}
+
+              public static final class Item {
+                  public File file;
+                  public String name;
+                  public long created;
+                  public long size;
+              }
+
+              public static File dir() {
+                  return new File(Environment.getExternalStorageDirectory(), "BloodKnife/themes");
+              }
+
+              public static boolean hasAccess(Context c) {
+                  if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+                  return c.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              public static void requestAccess(Activity a) {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      try {
+                          a.startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                  Uri.parse("package:" + a.getPackageName())));
+                      } catch (Exception e) {
+                          a.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                      }
+                  } else {
+                      a.requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                              Manifest.permission.READ_EXTERNAL_STORAGE}, 7);
+                  }
+              }
+
+              public static String safeName(String raw) {
+                  String n = raw == null ? "" : raw.trim().replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+                  if (n.length() > 40) n = n.substring(0, 40);
+                  return n.trim();
+              }
+
+              /** Тип значения для известного ключа настроек; null — ключ чужой, его в тему не берём. */
+              private static Class<?> expectedType(String k) {
+                  switch (k) {
+                      case Cfg.K_ENABLED: case Cfg.K_SMALL: case Cfg.K_NOCLIP: case Cfg.K_HIDE: case Cfg.K_USE_IMG:
+                      case Cfg.K_OV_ENABLED: case Cfg.K_HIDE_DIGITS: case Cfg.K_CUSTOM_LBL: case Cfg.K_PRESS_ANIM:
+                      case Cfg.K_KEYIMG_ON: case Cfg.K_GLASS_ON:
+                          return Boolean.class;
+                      case Cfg.K_IMG: case Cfg.K_OV_IMG:
+                          return String.class;
+                      case Cfg.K_SHAPE: case Cfg.K_BG: case Cfg.K_TEXT: case Cfg.K_TEXT_SCALE: case Cfg.K_OPACITY:
+                      case Cfg.K_SX: case Cfg.K_SY: case Cfg.K_OV_SIZE: case Cfg.K_OV_ROT: case Cfg.K_OV_X: case Cfg.K_OV_Y:
+                      case Cfg.K_KEY_GAP: case Cfg.K_SPREAD_X: case Cfg.K_SPREAD_Y: case Cfg.K_PRESS_POP:
+                      case Cfg.K_GLASS_TINT: case Cfg.K_GLASS_FILL: case Cfg.K_GLASS_RIM:
+                          return Integer.class;
+                      default:
+                          if (k.matches(Cfg.K_LBL + "[0-9]") || k.matches(Cfg.K_KEYIMG + "[0-9]")) return String.class;
+                          return null;
+                  }
+              }
+
+              /** Оставляет только известные ключи с правильным типом: кривой файл темы не сможет уронить приложение. */
+              public static Map<String, Object> sanitize(Map<String, ?> in) {
+                  Map<String, Object> out = new HashMap<>();
+                  for (Map.Entry<String, ?> e : in.entrySet()) {
+                      Class<?> t = expectedType(e.getKey());
+                      Object v = e.getValue();
+                      if (t == null || v == null) continue;
+                      if (t == Boolean.class && v instanceof Boolean) out.put(e.getKey(), v);
+                      else if (t == Integer.class && v instanceof Number) out.put(e.getKey(), ((Number) v).intValue());
+                      else if (t == String.class && v instanceof String && ((String) v).length() <= 400000) out.put(e.getKey(), v);
+                  }
+                  return out;
+              }
+
+              public static void save(String name, Map<String, Object> prefs) throws Exception {
+                  String n = safeName(name);
+                  if (n.isEmpty()) throw new IllegalArgumentException("empty name");
+                  File d = dir();
+                  if (!d.exists() && !d.mkdirs()) throw new IOException("не удалось создать папку " + d);
+                  JSONObject root = new JSONObject();
+                  root.put("app", "BloodKnife");
+                  root.put("format", 1);
+                  root.put("name", n);
+                  root.put("created", System.currentTimeMillis());
+                  JSONObject p = new JSONObject();
+                  for (Map.Entry<String, Object> e : prefs.entrySet()) p.put(e.getKey(), e.getValue());
+                  root.put("prefs", p);
+                  File tmp = new File(d, n + ".json.tmp");
+                  File f = new File(d, n + ".json");
+                  try (OutputStream os = new FileOutputStream(tmp)) {
+                      os.write(root.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+                  if (f.exists() && !f.delete()) throw new IOException("не удалось заменить старый файл темы");
+                  if (!tmp.renameTo(f)) throw new IOException("не удалось записать файл темы");
+              }
+
+              public static List<Item> list() {
+                  List<Item> out = new ArrayList<>();
+                  File[] fs = dir().listFiles();
+                  if (fs == null) return out;
+                  for (File f : fs) {
+                      String fn = f.getName();
+                      if (!f.isFile() || !fn.endsWith(".json")) continue;
+                      Item it = new Item();
+                      it.file = f;
+                      it.name = fn.substring(0, fn.length() - 5);
+                      it.created = f.lastModified();
+                      it.size = f.length();
+                      out.add(it);
+                  }
+                  Collections.sort(out, (a, b) -> Long.compare(b.created, a.created));
+                  return out;
+              }
+
+              public static Map<String, Object> read(File f) throws Exception {
+                  if (f.length() > 3000000L) throw new IOException("файл темы слишком большой");
+                  byte[] raw = new byte[(int) f.length()];
+                  try (InputStream is = new FileInputStream(f)) {
+                      int off = 0;
+                      while (off < raw.length) {
+                          int r = is.read(raw, off, raw.length - off);
+                          if (r < 0) break;
+                          off += r;
+                      }
+                  }
+                  JSONObject p = new JSONObject(new String(raw, StandardCharsets.UTF_8)).getJSONObject("prefs");
+                  Map<String, Object> out = new HashMap<>();
+                  Iterator<String> it = p.keys();
+                  while (it.hasNext()) {
+                      String k = it.next();
+                      out.put(k, p.get(k));
+                  }
+                  return sanitize(out);
               }
           }
           PINSKIN_EOF
