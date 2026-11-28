@@ -30,8 +30,8 @@ jobs:
                   applicationId 'com.pinskin.lsp'
                   minSdk 26
                   targetSdk 33
-                  versionCode 17
-                  versionName '1.16'
+                  versionCode 18
+                  versionName '1.17'
               }
               buildTypes {
                   release { minifyEnabled false }
@@ -92,6 +92,7 @@ jobs:
 
           import android.animation.ValueAnimator;
           import android.content.Context;
+          import android.graphics.Bitmap;
           import android.graphics.Canvas;
           import android.graphics.Matrix;
           import android.graphics.Paint;
@@ -135,8 +136,19 @@ jobs:
 
               @Override
               protected void onDraw(Canvas c) {
+                  render(c, getWidth(), getHeight());
+              }
+
+              /** Снимок фона в уменьшенном размере: из него превью строит «фон под кнопками» для эффекта капли. */
+              public Bitmap snapshot(int bw, int bh) {
+                  Bitmap b = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                  render(new Canvas(b), bw, bh);
+                  return b;
+              }
+
+              private void render(Canvas c, float w, float h) {
                   c.drawColor(0xFF07070B);
-                  float w = getWidth(), h = getHeight(), big = Math.max(w, h);
+                  float big = Math.max(w, h);
                   for (int i = 0; i < BLOBS.length; i++) {
                       float[] b = BLOBS[i];
                       float x = w * (b[0] + 0.14f * (float) Math.sin(t * b[4] + b[5]));
@@ -147,6 +159,203 @@ jobs:
                       shaders[i].setLocalMatrix(m);
                       p.setShader(shaders[i]);
                       c.drawCircle(x, y, rad, p);
+                  }
+              }
+          }
+          PINSKIN_EOF
+          mkdir -p 'app/src/main/java/com/pinskin/lsp'
+          cat > 'app/src/main/java/com/pinskin/lsp/Backdrop.java' <<'PINSKIN_EOF'
+          package com.pinskin.lsp;
+
+          import android.app.WallpaperManager;
+          import android.content.Context;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Canvas;
+          import android.graphics.Matrix;
+          import android.graphics.Paint;
+          import android.graphics.drawable.Drawable;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.ParcelFileDescriptor;
+          import android.os.SystemClock;
+          import android.system.Os;
+          import android.system.OsConstants;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.WeakHashMap;
+
+          /**
+           * «Фон под кнопками» для эффекта капли: уменьшенная копия обоев (и её размытая версия) в координатах окна.
+           * В SystemUI берём обои телефона; в приложении превью подставляет свой фон (setCustom).
+           */
+          public final class Backdrop {
+              private Backdrop() {}
+
+              public static final int SCALE = 8;                 // пикселей окна на пиксель фона
+              public static volatile Bitmap sharp, blur;
+              public static volatile int scale = SCALE;
+              private static volatile int winW, winH;
+              private static volatile boolean custom, loading;
+              private static long lastCheck, failUntil;
+              private static int wpId = Integer.MIN_VALUE;
+              private static final Handler H = new Handler(Looper.getMainLooper());
+              private static final WeakHashMap<Drawable, Boolean> USERS = new WeakHashMap<>();
+
+              public static boolean isCustom() { return custom; }
+
+              public static synchronized void register(Drawable d) { USERS.put(d, Boolean.TRUE); }
+
+              private static void notifyUsers() {
+                  final List<Drawable> list;
+                  synchronized (Backdrop.class) { list = new ArrayList<>(USERS.keySet()); }
+                  H.post(new Runnable() {
+                      @Override public void run() { for (Drawable d : list) d.invalidateSelf(); }
+                  });
+              }
+
+              /** Приложение само задаёт фон (для превью). */
+              public static void setCustom(Bitmap sharpB, Bitmap blurB, int scalePx, int w, int h) {
+                  custom = true;
+                  sharp = sharpB;
+                  blur = blurB;
+                  scale = scalePx;
+                  winW = w;
+                  winH = h;
+                  notifyUsers();
+              }
+
+              /** Запрашивает загрузку обоев (в фоне). Дёшево: большинство вызовов сразу возвращаются. */
+              public static void ensure(final Context ctx, final int w, final int h) {
+                  if (custom || loading || w <= 0 || h <= 0) return;
+                  long now = SystemClock.uptimeMillis();
+                  if (now < failUntil) return;
+                  if (sharp != null && now - lastCheck < 5000L && w == winW && h == winH) return;
+                  lastCheck = now;
+                  loading = true;
+                  final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                  Thread t = new Thread(new Runnable() {
+                      @Override public void run() {
+                          try {
+                              load(app, w, h);
+                          } catch (Throwable e) {
+                              failUntil = SystemClock.uptimeMillis() + 60000L;   // не пробуем чаще раза в минуту
+                          } finally {
+                              loading = false;
+                          }
+                      }
+                  }, "PinSkin-backdrop");
+                  t.setDaemon(true);
+                  t.start();
+              }
+
+              private static void load(Context ctx, int w, int h) throws Exception {
+                  WallpaperManager wm = WallpaperManager.getInstance(ctx);
+                  int id = wm.getWallpaperId(WallpaperManager.FLAG_LOCK) * 31 + wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM);
+                  if (sharp != null && id == wpId && w == winW && h == winH) return;
+                  ParcelFileDescriptor pfd = null;
+                  try { pfd = wm.getWallpaperFile(WallpaperManager.FLAG_LOCK); } catch (Throwable ignored) { }
+                  if (pfd == null) {
+                      try { pfd = wm.getWallpaperFile(WallpaperManager.FLAG_SYSTEM); } catch (Throwable ignored) { }
+                  }
+                  if (pfd == null) throw new Exception("нет файла обоев (живые обои или свой провайдер)");
+                  Bitmap src;
+                  try {
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      o.inJustDecodeBounds = true;
+                      BitmapFactory.decodeFileDescriptor(pfd.getFileDescriptor(), null, o);
+                      int big = Math.max(o.outWidth, o.outHeight);
+                      int sample = 1;
+                      while (big / (sample * 2) >= 900) sample *= 2;
+                      try { Os.lseek(pfd.getFileDescriptor(), 0L, OsConstants.SEEK_SET); } catch (Throwable ignored) { }
+                      BitmapFactory.Options o2 = new BitmapFactory.Options();
+                      o2.inSampleSize = sample;
+                      src = BitmapFactory.decodeFileDescriptor(pfd.getFileDescriptor(), null, o2);
+                  } finally {
+                      try { pfd.close(); } catch (Throwable ignored) { }
+                  }
+                  if (src == null) throw new Exception("не удалось декодировать обои");
+                  build(src, w, h);
+                  wpId = id;
+              }
+
+              /** Обои «cover» на весь экран, уменьшены в SCALE раз; sharp — чуть смягчены, blur — сильно размыты. */
+              private static void build(Bitmap src, int w, int h) {
+                  int bw = Math.max(8, w / SCALE), bh = Math.max(8, h / SCALE);
+                  float k = Math.max(bw / (float) src.getWidth(), bh / (float) src.getHeight());
+                  int tw = Math.max(1, Math.round(src.getWidth() * k * 2f));   // сначала в 2 раза крупнее цели: лучше усреднение
+                  int th = Math.max(1, Math.round(src.getHeight() * k * 2f));
+                  Bitmap pre = Bitmap.createScaledBitmap(src, tw, th, true);
+                  Bitmap s = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                  Canvas c = new Canvas(s);
+                  c.drawColor(0xFF000000);
+                  Matrix m = new Matrix();
+                  m.setScale(0.5f, 0.5f);
+                  m.postTranslate((bw - tw * 0.5f) / 2f, (bh - th * 0.5f) / 2f);
+                  c.drawBitmap(pre, m, new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG));
+                  if (pre != src) src.recycle();
+                  Bitmap sh = boxBlur(s, 1, 1);
+                  Bitmap bl = boxBlur(s, 4, 2);
+                  sharp = sh;
+                  blur = bl;
+                  scale = SCALE;
+                  winW = w;
+                  winH = h;
+                  notifyUsers();
+              }
+
+              // ---------------------------------------------------------------- простое размытие (box blur)
+              public static Bitmap boxBlur(Bitmap in, int r, int passes) {
+                  int w = in.getWidth(), h = in.getHeight();
+                  int[] px = new int[w * h];
+                  in.getPixels(px, 0, w, 0, 0, w, h);
+                  int[] tmp = new int[w * h];
+                  for (int p = 0; p < passes; p++) {
+                      blurH(px, tmp, w, h, r);
+                      blurV(tmp, px, w, h, r);
+                  }
+                  Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                  out.setPixels(px, 0, w, 0, 0, w, h);
+                  return out;
+              }
+
+              private static void blurH(int[] src, int[] dst, int w, int h, int r) {
+                  int div = 2 * r + 1;
+                  for (int y = 0; y < h; y++) {
+                      int row = y * w;
+                      int sr = 0, sg = 0, sb = 0;
+                      for (int i = -r; i <= r; i++) {
+                          int c = src[row + Math.min(w - 1, Math.max(0, i))];
+                          sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255;
+                      }
+                      for (int x = 0; x < w; x++) {
+                          dst[row + x] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+                          int add = src[row + Math.min(w - 1, x + r + 1)];
+                          int sub = src[row + Math.max(0, x - r)];
+                          sr += ((add >> 16) & 255) - ((sub >> 16) & 255);
+                          sg += ((add >> 8) & 255) - ((sub >> 8) & 255);
+                          sb += (add & 255) - (sub & 255);
+                      }
+                  }
+              }
+
+              private static void blurV(int[] src, int[] dst, int w, int h, int r) {
+                  int div = 2 * r + 1;
+                  for (int x = 0; x < w; x++) {
+                      int sr = 0, sg = 0, sb = 0;
+                      for (int i = -r; i <= r; i++) {
+                          int c = src[Math.min(h - 1, Math.max(0, i)) * w + x];
+                          sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255;
+                      }
+                      for (int y = 0; y < h; y++) {
+                          dst[y * w + x] = 0xFF000000 | ((sr / div) << 16) | ((sg / div) << 8) | (sb / div);
+                          int add = src[Math.min(h - 1, y + r + 1) * w + x];
+                          int sub = src[Math.max(0, y - r) * w + x];
+                          sr += ((add >> 16) & 255) - ((sub >> 16) & 255);
+                          sg += ((add >> 8) & 255) - ((sub >> 8) & 255);
+                          sb += (add & 255) - (sub & 255);
+                      }
                   }
               }
           }
@@ -164,7 +373,7 @@ jobs:
               public static final String MODULE_PKG = "com.pinskin.lsp";
               public static final String PREFS = "pinskin_prefs";
               /** Версия кода модуля. Должна совпадать с versionName в app/build.gradle. SystemUI присылает её приложению. */
-              public static final String VERSION = "1.16";
+              public static final String VERSION = "1.17";
 
               public static final String K_ENABLED = "enabled";
               public static final String K_SHAPE = "shape";          // 0 круг, 1 скруглённый, 2 квадрат
@@ -190,6 +399,11 @@ jobs:
 
               public static final String K_HIDE_DIGITS = "hideDigits";
               public static final String K_CUSTOM_LBL = "customLabels";
+              public static final String K_DROP_ON = "dropOn";
+              public static final String K_DROP_BLUR = "dropBlur";     // 0..100 % размытие фона внутри капли
+              public static final String K_DROP_ZOOM = "dropZoom";     // 100..140 % увеличение фона внутри
+              public static final String K_DROP_RIM = "dropRim";       // 0..100 % яркость кромки и блика
+              public static final String K_DROP_TINT = "dropTint";     // 0..40 % белая подкраска
               public static final String K_GLASS_ON = "glassOn";
               public static final String K_GLASS_TINT = "glassTint";   // ARGB цвет стекла
               public static final String K_GLASS_FILL = "glassFill";   // 5..60 % плотность стекла
@@ -214,7 +428,8 @@ jobs:
               public boolean keyImgOn;
               public boolean pressAnim;
               public int keyGap;
-              public boolean glassOn;
+              public boolean glassOn, dropOn;
+              public int dropBlur, dropZoom, dropRim, dropTint;
               public int glassTint, glassFill, glassRim;
               public int spreadX, spreadY;
               public int pressPop;
@@ -276,6 +491,11 @@ jobs:
                   c.pressAnim = sp.b(K_PRESS_ANIM, false);
                   c.keyGap = sp.i(K_KEY_GAP, 12);
                   c.glassOn = sp.b(K_GLASS_ON, false);
+                  c.dropOn = sp.b(K_DROP_ON, false);
+                  c.dropBlur = sp.i(K_DROP_BLUR, 60);
+                  c.dropZoom = sp.i(K_DROP_ZOOM, 115);
+                  c.dropRim = sp.i(K_DROP_RIM, 80);
+                  c.dropTint = sp.i(K_DROP_TINT, 10);
                   c.glassTint = sp.i(K_GLASS_TINT, 0xFFFFFFFF);
                   c.glassFill = sp.i(K_GLASS_FILL, 28);
                   c.glassRim = sp.i(K_GLASS_RIM, 70);
@@ -851,6 +1071,206 @@ jobs:
           }
           PINSKIN_EOF
           mkdir -p 'app/src/main/java/com/pinskin/lsp'
+          cat > 'app/src/main/java/com/pinskin/lsp/KeyDrop.java' <<'PINSKIN_EOF'
+          package com.pinskin.lsp;
+
+          import android.animation.ValueAnimator;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.ColorFilter;
+          import android.graphics.LinearGradient;
+          import android.graphics.Matrix;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.RadialGradient;
+          import android.graphics.Rect;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.drawable.Drawable;
+          import android.view.View;
+
+          import java.lang.ref.WeakReference;
+
+          /**
+           * Кнопка-«капля» (как жидкое стекло на iPhone): внутри размытый и слегка увеличенный фон под кнопкой,
+           * у края сильнее увеличенное кольцо (преломление), яркая кромка, блик и подсветка при нажатии.
+           * Фон берётся из Backdrop (обои телефона). Если фона нет, рисуется матовая заливка.
+           */
+          public final class KeyDrop extends Drawable implements PressGlow {
+              private static final int WHITE = 0xFFFFFFFF;
+
+              private final WeakReference<View> host;
+              private final int shape;
+              private final float blur, zoom, rim, tintA, gapFrac, density;
+              private final Paint basePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+              private final Paint mixPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+              private final Paint fallbackP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint tintP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint shadeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint specP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint edgeP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint innerP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint boostP = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Path path = new Path();
+              private final Path innerPath = new Path();
+              private final Path ringPath = new Path();
+              private final RectF r = new RectF();
+              private final RectF ri = new RectF();
+              private final RectF spec = new RectF();
+              private final RectF srcF = new RectF();
+              private final Matrix m = new Matrix();
+              private final int[] loc = new int[2];
+              private float boost;
+              private ValueAnimator anim;
+
+              /** blurPct 0..100, zoomPct 100..140, rimPct 0..100, tintPct 0..40, gapPct 0..40. */
+              public KeyDrop(View host, int shape, int blurPct, int zoomPct, int rimPct, int tintPct, int gapPct, float density) {
+                  this.host = new WeakReference<View>(host);
+                  this.shape = shape;
+                  this.blur = Math.max(0, Math.min(100, blurPct)) / 100f;
+                  this.zoom = Math.max(100, Math.min(140, zoomPct)) / 100f;
+                  this.rim = Math.max(0, Math.min(100, rimPct)) / 100f;
+                  this.tintA = Math.max(0, Math.min(40, tintPct)) / 100f;
+                  this.gapFrac = Math.max(0, Math.min(40, gapPct)) / 100f;
+                  this.density = density;
+                  edgeP.setStyle(Paint.Style.STROKE);
+                  edgeP.setStrokeWidth(1.6f * density);
+                  innerP.setStyle(Paint.Style.STROKE);
+                  innerP.setStrokeWidth(2.4f * density);
+                  boostP.setColor(WHITE);
+                  Backdrop.register(this);
+              }
+
+              private static int a(int color, float alpha01) {
+                  float al = Math.max(0f, Math.min(1f, alpha01));
+                  return (color & 0x00FFFFFF) | (Math.round(al * 255f) << 24);
+              }
+
+              private void shapePath(Path p, RectF rect, float rad) {
+                  p.reset();
+                  if (shape == 0) p.addOval(rect, Path.Direction.CW);
+                  else p.addRoundRect(rect, rad, rad, Path.Direction.CW);
+              }
+
+              @Override
+              protected void onBoundsChange(Rect b) {
+                  float m0 = Math.min(b.width(), b.height());
+                  if (shape == 0) {
+                      float s = m0 * (1f - gapFrac);
+                      r.set(b.exactCenterX() - s / 2f, b.exactCenterY() - s / 2f, b.exactCenterX() + s / 2f, b.exactCenterY() + s / 2f);
+                  } else {
+                      float g = m0 * gapFrac / 2f;
+                      r.set(b.left + g, b.top + g, b.right - g, b.bottom - g);
+                  }
+                  float rad = shape == 1 ? Math.min(18f * density, m0 * 0.3f) : 0f;
+                  shapePath(path, r, rad);
+
+                  float inset = 2.6f * density;
+                  ri.set(r);
+                  ri.inset(inset, inset);
+                  shapePath(innerPath, ri, Math.max(0f, rad - inset));
+
+                  // кольцо у края: здесь фон увеличен сильнее — как преломление в линзе
+                  float ins2 = 0.13f * Math.min(r.width(), r.height());
+                  RectF rr = new RectF(r);
+                  rr.inset(ins2, ins2);
+                  Path core = new Path();
+                  shapePath(core, rr, Math.max(0f, rad - ins2));
+                  ringPath.reset();
+                  if (!ringPath.op(path, core, Path.Op.DIFFERENCE)) {
+                      ringPath.set(path);
+                  }
+
+                  fallbackP.setShader(new LinearGradient(0, r.top, 0, r.bottom, a(WHITE, 0.20f), a(WHITE, 0.08f), Shader.TileMode.CLAMP));
+                  tintP.setColor(a(WHITE, tintA));
+                  float radius = Math.max(1f, Math.max(r.width(), r.height()) / 2f);
+                  shadeP.setShader(new RadialGradient(r.centerX(), r.centerY(), radius,
+                          new int[]{a(0xFF000000, 0f), a(0xFF000000, 0f), a(0xFF000000, 0.24f)}, new float[]{0f, 0.68f, 1f},
+                          Shader.TileMode.CLAMP));
+                  spec.set(r.left + r.width() * 0.16f, r.top + r.height() * 0.07f, r.left + r.width() * 0.66f, r.top + r.height() * 0.36f);
+                  specP.setShader(new LinearGradient(spec.left, spec.top, spec.right, spec.bottom,
+                          a(WHITE, 0.55f * rim), a(WHITE, 0f), Shader.TileMode.CLAMP));
+                  float[] pos = {0f, 0.4f, 0.62f, 1f};
+                  edgeP.setShader(new LinearGradient(r.left, r.top, r.right, r.bottom,
+                          new int[]{a(WHITE, 0.95f * rim), a(WHITE, 0.14f * rim), a(WHITE, 0.05f * rim), a(WHITE, 0.7f * rim)},
+                          pos, Shader.TileMode.CLAMP));
+                  // подсветка внутренней кромки снизу справа: «каустика» капли
+                  innerP.setShader(new LinearGradient(r.right, r.bottom, r.left, r.top,
+                          new int[]{a(WHITE, 0.55f * rim), a(WHITE, 0.06f * rim), a(WHITE, 0.02f * rim), a(WHITE, 0.30f * rim)},
+                          pos, Shader.TileMode.CLAMP));
+              }
+
+              private void backdrop(Canvas c, View v, Bitmap sh, Bitmap bl, float z) {
+                  v.getLocationInWindow(loc);
+                  float s = Backdrop.scale;
+                  float cx = loc[0] + r.centerX();
+                  float cy = loc[1] + r.centerY();
+                  float hw = r.width() / 2f / z;
+                  float hh = r.height() / 2f / z;
+                  srcF.set((cx - hw) / s, (cy - hh) / s, (cx + hw) / s, (cy + hh) / s);
+                  m.setRectToRect(srcF, r, Matrix.ScaleToFit.FILL);
+                  c.drawBitmap(sh, m, basePaint);
+                  if (blur > 0f) {
+                      mixPaint.setAlpha(Math.round(255f * blur));
+                      c.drawBitmap(bl, m, mixPaint);
+                  }
+              }
+
+              @Override
+              public void draw(Canvas c) {
+                  if (r.isEmpty()) return;
+                  View v = host.get();
+                  if (v != null && !Backdrop.isCustom()) {
+                      View root = v.getRootView();
+                      Backdrop.ensure(v.getContext(), root.getWidth(), root.getHeight());
+                  }
+                  Bitmap sh = Backdrop.sharp, bl = Backdrop.blur;
+                  boolean have = v != null && sh != null && bl != null;
+
+                  c.save();
+                  c.clipPath(path);
+                  if (have) backdrop(c, v, sh, bl, zoom); else c.drawRect(r, fallbackP);
+                  c.restore();
+                  if (have) {
+                      c.save();
+                      c.clipPath(ringPath);
+                      backdrop(c, v, sh, bl, zoom * 1.35f);
+                      c.restore();
+                  }
+                  c.drawPath(path, tintP);
+                  c.drawPath(path, shadeP);
+                  c.save();
+                  c.clipPath(path);
+                  c.drawOval(spec, specP);
+                  c.restore();
+                  if (boost > 0f) {
+                      boostP.setAlpha(Math.round(255f * 0.22f * boost));
+                      c.drawPath(path, boostP);
+                  }
+                  c.drawPath(innerPath, innerP);
+                  c.drawPath(path, edgeP);
+              }
+
+              @Override
+              public void press(boolean down, long delay) {
+                  if (anim != null) anim.cancel();
+                  anim = ValueAnimator.ofFloat(boost, down ? 1f : 0f);
+                  anim.setDuration(down ? 70L : 240L);
+                  anim.setStartDelay(down ? 0L : delay);
+                  anim.addUpdateListener(va -> {
+                      boost = (float) va.getAnimatedValue();
+                      invalidateSelf();
+                  });
+                  anim.start();
+              }
+
+              @Override public void setAlpha(int alpha) { }
+              @Override public void setColorFilter(ColorFilter f) { }
+              @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+          }
+          PINSKIN_EOF
+          mkdir -p 'app/src/main/java/com/pinskin/lsp'
           cat > 'app/src/main/java/com/pinskin/lsp/KeyGlass.java' <<'PINSKIN_EOF'
           package com.pinskin.lsp;
 
@@ -872,7 +1292,7 @@ jobs:
            * блик сверху, двойная стеклянная кромка и подсветка при нажатии.
            * Это имитация: настоящего размытия обоев под кнопкой здесь нет.
            */
-          public final class KeyGlass extends Drawable {
+          public final class KeyGlass extends Drawable implements PressGlow {
               private static final int WHITE = 0xFFFFFFFF;
 
               private final int shape;
@@ -1163,7 +1583,9 @@ jobs:
                           if (kb != null) bmp = kb;
                       }
                   }
-                  if (c.glassOn && bmp == null) {
+                  if (c.dropOn && bmp == null) {
+                      key.setBackground(new KeyDrop(key, shape, c.dropBlur, c.dropZoom, c.dropRim, c.dropTint, c.keyGap, density));
+                  } else if (c.glassOn && bmp == null) {
                       key.setBackground(new KeyGlass(shape, c.glassTint, c.glassFill, c.glassRim, c.keyGap, density));
                   } else {
                       key.setBackground(new KeyShape(shape, c.bgColor, bmp, c.keyGap, density));
@@ -1296,6 +1718,7 @@ jobs:
               private LinearLayout page;             // текущая страница (колонка)
               private TextView diagView;
               private OverlayLayer overlayLayer, underLayer;
+              private AuroraView aurora;
               private View previewCard;
               private Cfg lastCfg;
               private final ImageView[] keyThumbs = new ImageView[10];
@@ -1326,7 +1749,8 @@ jobs:
                   setupWindow();
 
                   FrameLayout frame = new FrameLayout(this);
-                  frame.addView(new AuroraView(this), new FrameLayout.LayoutParams(-1, -1));
+                  aurora = new AuroraView(this);
+                  frame.addView(aurora, new FrameLayout.LayoutParams(-1, -1));
                   for (int i = 0; i < TABS; i++) {
                       ScrollView sv = new ScrollView(this);
                       sv.setVerticalScrollBarEnabled(false);
@@ -1343,6 +1767,7 @@ jobs:
                   buildCredits();
                   buildTabBar(frame);
                   setContentView(frame);
+                  prepareBackdrop(frame);
 
                   for (int i = 0; i < TABS; i++) if (i != selected) pages[i].setVisibility(View.GONE);
                   indicator.setTranslationX(selected * dp(TAB_W));
@@ -1462,6 +1887,20 @@ jobs:
                           + "если на кнопке своя картинка, стекло не рисуется.", 12, TEXT2, false);
                   glassHint.setPadding(0, dp(6), 0, 0);
                   cur.addView(glassHint);
+
+                  card("Капля (жидкое стекло)");
+                  sw("Кнопки-капли", Cfg.K_DROP_ON, c.dropOn);
+                  seek("Размытие фона внутри", Cfg.K_DROP_BLUR, 0, 100, c.dropBlur, "%");
+                  seek("Увеличение фона внутри", Cfg.K_DROP_ZOOM, 100, 140, c.dropZoom, "%");
+                  seek("Яркость кромки и блика", Cfg.K_DROP_RIM, 0, 100, c.dropRim, "%");
+                  seek("Белая подкраска", Cfg.K_DROP_TINT, 0, 40, c.dropTint, "%");
+                  TextView dropHint = tv("Внутри кнопки показан размытый и слегка увеличенный фон под ней, у края фон "
+                          + "увеличен сильнее, как в линзе. На экране блокировки фон берётся из обоев телефона (обычные "
+                          + "картинки; живые обои и фирменные обои HiOS могут не подойти): если обои не получилось "
+                          + "прочитать, кнопка рисуется как матовое стекло. В превью фоном служит фон приложения. "
+                          + "Работает вместо «Стекла» и «Цвета кнопок»; своя картинка на кнопке главнее.", 12, TEXT2, false);
+                  dropHint.setPadding(0, dp(6), 0, 0);
+                  cur.addView(dropHint);
 
                   card("Расстояние между кнопками");
                   seek("По горизонтали", Cfg.K_SPREAD_X, -50, 30, c.spreadX, "%");
@@ -2073,6 +2512,17 @@ jobs:
                       keyThumbs[d].setImageDrawable(null);
                       keyThumbTxt[d].setVisibility(View.VISIBLE);
                   }
+              }
+
+              /** Для превью капли: фоном служит анимированный фон приложения (снимок), как обои на экране блокировки. */
+              private void prepareBackdrop(final FrameLayout frame) {
+                  frame.post(() -> {
+                      int w = frame.getWidth(), h = frame.getHeight();
+                      if (w <= 0 || h <= 0 || aurora == null) return;
+                      int sc = Backdrop.SCALE;
+                      Bitmap s = aurora.snapshot(Math.max(8, w / sc), Math.max(8, h / sc));
+                      Backdrop.setCustom(Backdrop.boxBlur(s, 1, 1), Backdrop.boxBlur(s, 4, 2), sc, w, h);
+                  });
               }
 
               // ====================================================================== custom labels
@@ -3047,7 +3497,8 @@ jobs:
 
               public static void onTouch(View key, MotionEvent e, Cfg c) {
                   if (c == null || !c.enabled) return;
-                  KeyGlass glass = (c.glassOn && key.getBackground() instanceof KeyGlass) ? (KeyGlass) key.getBackground() : null;
+                  PressGlow glass = ((c.glassOn || c.dropOn) && key.getBackground() instanceof PressGlow)
+                          ? (PressGlow) key.getBackground() : null;
                   if (!c.pressAnim && glass == null) return;
                   int a = e.getActionMasked();
                   float small = c.small ? 0.8f : 1f;
@@ -3080,6 +3531,15 @@ jobs:
                       }
                   }
               }
+          }
+          PINSKIN_EOF
+          mkdir -p 'app/src/main/java/com/pinskin/lsp'
+          cat > 'app/src/main/java/com/pinskin/lsp/PressGlow.java' <<'PINSKIN_EOF'
+          package com.pinskin.lsp;
+
+          /** Фон кнопки, который подсвечивается при касании (стекло, капля). */
+          public interface PressGlow {
+              void press(boolean down, long delay);
           }
           PINSKIN_EOF
           mkdir -p 'app/src/main/java/com/pinskin/lsp'
@@ -3160,7 +3620,7 @@ jobs:
                   switch (k) {
                       case Cfg.K_ENABLED: case Cfg.K_SMALL: case Cfg.K_NOCLIP: case Cfg.K_HIDE: case Cfg.K_USE_IMG:
                       case Cfg.K_OV_ENABLED: case Cfg.K_HIDE_DIGITS: case Cfg.K_CUSTOM_LBL: case Cfg.K_PRESS_ANIM:
-                      case Cfg.K_KEYIMG_ON: case Cfg.K_GLASS_ON: case Cfg.K_OV_UNDER:
+                      case Cfg.K_KEYIMG_ON: case Cfg.K_GLASS_ON: case Cfg.K_OV_UNDER: case Cfg.K_DROP_ON:
                           return Boolean.class;
                       case Cfg.K_IMG: case Cfg.K_OV_IMG:
                           return String.class;
@@ -3168,6 +3628,7 @@ jobs:
                       case Cfg.K_SX: case Cfg.K_SY: case Cfg.K_OV_SIZE: case Cfg.K_OV_ROT: case Cfg.K_OV_X: case Cfg.K_OV_Y:
                       case Cfg.K_KEY_GAP: case Cfg.K_SPREAD_X: case Cfg.K_SPREAD_Y: case Cfg.K_PRESS_POP:
                       case Cfg.K_GLASS_TINT: case Cfg.K_GLASS_FILL: case Cfg.K_GLASS_RIM:
+                      case Cfg.K_DROP_BLUR: case Cfg.K_DROP_ZOOM: case Cfg.K_DROP_RIM: case Cfg.K_DROP_TINT:
                           return Integer.class;
                       default:
                           if (k.matches(Cfg.K_LBL + "[0-9]") || k.matches(Cfg.K_KEYIMG + "[0-9]")) return String.class;
